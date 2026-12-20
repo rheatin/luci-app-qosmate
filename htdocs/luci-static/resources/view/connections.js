@@ -50,8 +50,8 @@ var dscpToString = function(mark) {
 
 var getDscpColor = function(mark) {
     var dscp = (typeof mark === 'number' ? mark : parseInt(mark, 10)) & 0x3F;
-    if (dscp === 46 || dscp >= 48) return '#d9534f'; // High / Voice / Realtime (Red)
-    if (dscp >= 32 && dscp <= 40) return '#f0ad4e';  // Video / Priority (Orange)
+    if (dscp === 40 || dscp === 46 || dscp >= 48) return '#d9534f'; // Realtime: CS5/EF/CS6/CS7 (Red)
+    if (dscp >= 32 && dscp < 40) return '#f0ad4e';                  // Fast / Video: CS4/AF4x (Orange)
     if (dscp >= 18 && dscp <= 30) return '#0275d8';  // Critical / Bulk (Blue)
     if (dscp >= 8 && dscp <= 16) return '#5bc0de';   // Low / Background (Cyan)
     return '#6c757d';                                 // Default CS0 (Gray)

@@ -75,13 +75,15 @@ local function extract_connection_raw(line)
     if proto == "icmp" or proto == "icmpv6" then
         src1, dst1 = line:match("src=(%S+)%s+dst=(%S+)")
         if not (src1 and dst1) then return nil end
-        local p, b = line:match("packets=(%d+)%s+bytes=(%d+)")
-        pkts1 = tonumber(p) or 0
-        bytes1 = tonumber(b) or 0
-        pkts2, bytes2 = 0, 0
+        local rest = line:match("dst=%S+(.*)$")
+        if rest then
+            src2, dst2 = rest:match("src=(%S+)%s+dst=(%S+)")
+        end
+        if not (src2 and dst2) then
+            src2, dst2 = dst1, src1
+        end
         sport1, dport1 = "-", "-"
         sport2, dport2 = "-", "-"
-        src2, dst2 = dst1, src1
     else
         -- Match src, dst, sport, dport for direction 1
         src1, dst1, sport1, dport1 = line:match("src=(%S+)%s+dst=(%S+)%s+sport=(%d+)%s+dport=(%d+)")
@@ -96,19 +98,17 @@ local function extract_connection_raw(line)
             src2, dst2 = dst1, src1
             sport2, dport2 = dport1, sport1
         end
-
-        -- Packets and bytes (direction 1)
-        pkts1, bytes1 = line:match("packets=(%d+)%s+bytes=(%d+)")
-        pkts1 = tonumber(pkts1) or 0
-        bytes1 = tonumber(bytes1) or 0
-
-        -- Packets and bytes (direction 2)
-        if rest then
-            pkts2, bytes2 = rest:match("packets=(%d+)%s+bytes=(%d+)")
-        end
-        pkts2 = tonumber(pkts2) or 0
-        bytes2 = tonumber(bytes2) or 0
     end
+
+    -- Extract both directions' packets/bytes in order (avoids matching direction 1 twice)
+    local p_list, b_list = {}, {}
+    for p, b in line:gmatch("packets=(%d+)%s+bytes=(%d+)") do
+        p_list[#p_list + 1] = tonumber(p) or 0
+        b_list[#b_list + 1] = tonumber(b) or 0
+        if #p_list == 2 then break end
+    end
+    pkts1, bytes1 = p_list[1] or 0, b_list[1] or 0
+    pkts2, bytes2 = p_list[2] or 0, b_list[2] or 0
 
     local mark = tonumber(line:match("mark=(%d+)") or "0") or 0
     local dscp = math.floor(mark % 64)
@@ -144,6 +144,19 @@ local function extract_connection_raw(line)
     }
 end
 
+-- Consistently resolve owning host IP and relative in/out counters
+local function resolve_host_direction(raw)
+    if is_private_ip(raw.src1) then
+        return raw.src1, raw.sport1, raw.dst1, raw.dport1, raw.bytes2, raw.bytes1, raw.pkts2, raw.pkts1
+    elseif is_private_ip(raw.src2) then
+        return raw.src2, raw.sport2, raw.src1, raw.sport1, raw.bytes1, raw.bytes2, raw.pkts1, raw.pkts2
+    elseif is_private_ip(raw.dst1) then
+        return raw.dst1, raw.dport1, raw.src1, raw.sport1, raw.bytes1, raw.bytes2, raw.pkts1, raw.pkts2
+    else
+        return raw.src1, raw.sport1, raw.dst1, raw.dport1, raw.bytes2, raw.bytes1, raw.pkts2, raw.pkts1
+    end
+end
+
 -- Stream aggregate host summaries from /proc/net/nf_conntrack
 local function get_host_summaries()
     local f = io.open("/proc/net/nf_conntrack", "r")
@@ -162,33 +175,8 @@ local function get_host_summaries()
         if raw then
             total_connections = total_connections + 1
 
-            -- Identify LAN host IP and in/out direction
-            local host_ip, in_bytes, out_bytes, in_pkts, out_pkts
-            if is_private_ip(raw.src1) then
-                host_ip = raw.src1
-                out_bytes = raw.bytes1
-                in_bytes = raw.bytes2
-                out_pkts = raw.pkts1
-                in_pkts = raw.pkts2
-            elseif is_private_ip(raw.src2) then
-                host_ip = raw.src2
-                out_bytes = raw.bytes2
-                in_bytes = raw.bytes1
-                out_pkts = raw.pkts2
-                in_pkts = raw.pkts1
-            elseif is_private_ip(raw.dst1) then
-                host_ip = raw.dst1
-                in_bytes = raw.bytes1
-                out_bytes = raw.bytes2
-                in_pkts = raw.pkts1
-                out_pkts = raw.pkts2
-            else
-                host_ip = raw.src1
-                out_bytes = raw.bytes1
-                in_bytes = raw.bytes2
-                out_pkts = raw.pkts1
-                in_pkts = raw.pkts2
-            end
+            -- Identify owning host IP and in/out direction
+            local host_ip, _, _, _, in_bytes, out_bytes, in_pkts, out_pkts = resolve_host_direction(raw)
 
             total_in_bytes = total_in_bytes + in_bytes
             total_out_bytes = total_out_bytes + out_bytes
@@ -290,38 +278,14 @@ local function get_detailed_connections(args)
         if matched then
             local raw = extract_connection_raw(line)
             if raw then
+                local src, sport, dst, dport, in_bytes, out_bytes, in_pkts, out_pkts = resolve_host_direction(raw)
                 local is_ip_match = true
                 if target_ip and target_ip ~= "" and target_ip ~= "all" then
-                    is_ip_match = (raw.src1 == target_ip or raw.dst1 == target_ip or 
-                                   raw.src2 == target_ip or raw.dst2 == target_ip)
+                    is_ip_match = (src == target_ip)
                 end
 
                 if is_ip_match then
                     matching_total = matching_total + 1
-
-                    -- Format connection object relative to local host
-                    local src, sport, dst, dport, in_bytes, out_bytes, in_pkts, out_pkts
-                    if is_private_ip(raw.src1) or (target_ip and raw.src1 == target_ip) then
-                        src, sport = raw.src1, raw.sport1
-                        dst, dport = raw.dst1, raw.dport1
-                        out_bytes, in_bytes = raw.bytes1, raw.bytes2
-                        out_pkts, in_pkts = raw.pkts1, raw.pkts2
-                    elseif is_private_ip(raw.src2) or (target_ip and raw.src2 == target_ip) then
-                        src, sport = raw.src2, raw.sport2
-                        dst, dport = raw.src1, raw.sport1
-                        out_bytes, in_bytes = raw.bytes2, raw.bytes1
-                        out_pkts, in_pkts = raw.pkts2, raw.pkts1
-                    elseif is_private_ip(raw.dst1) or (target_ip and raw.dst1 == target_ip) then
-                        src, sport = raw.dst1, raw.dport1
-                        dst, dport = raw.src1, raw.sport1
-                        in_bytes, out_bytes = raw.bytes1, raw.bytes2
-                        in_pkts, out_pkts = raw.pkts1, raw.pkts2
-                    else
-                        src, sport = raw.src1, raw.sport1
-                        dst, dport = raw.dst1, raw.dport1
-                        out_bytes, in_bytes = raw.bytes1, raw.bytes2
-                        out_pkts, in_pkts = raw.pkts1, raw.pkts2
-                    end
 
                     local total_bytes = in_bytes + out_bytes
 
