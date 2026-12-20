@@ -48,13 +48,34 @@ var dscpToString = function(mark) {
     return dscpMap[dscp] || ('DSCP-' + dscp);
 };
 
+var dscpColorMap = {
+    0:  '#64748b', // CS0  - Default (Slate Gray)
+    8:  '#4f46e5', // CS1  - Bulk 1:15 (Indigo)
+    10: '#0d9488', // AF11 - Low Prio 1:14 (Teal)
+    12: '#0f766e', // AF12 - Low Prio 1:14 (Dark Teal)
+    14: '#115e59', // AF13 - Low Prio 1:14 (Deep Teal)
+    16: '#0284c7', // CS2  - Low Prio 1:14 (Sky Blue)
+    18: '#2563eb', // AF21 - Interactive (Royal Blue)
+    20: '#1d4ed8', // AF22 - Interactive (Blue)
+    22: '#1e40af', // AF23 - Interactive (Deep Blue)
+    24: '#16a34a', // CS3  - Streaming (Green)
+    26: '#15803d', // AF31 - Streaming (Dark Green)
+    28: '#166534', // AF32 - Streaming (Forest Green)
+    30: '#14532d', // AF33 - Streaming (Deep Green)
+    32: '#ea580c', // CS4  - Fast / Video 1:12 (Orange)
+    34: '#d97706', // AF41 - Fast / Remote 1:12 (Amber)
+    36: '#ca8a04', // AF42 - Fast / SlowTCP 1:12 (Gold)
+    38: '#a16207', // AF43 - Fast 1:12 (Ochre)
+    40: '#d81b60', // CS5  - Realtime / Ping 1:11 (Magenta)
+    46: '#e53935', // EF   - Realtime / Game / VoIP 1:11 (Crimson Red)
+    48: '#9333ea', // CS6  - Network Control 1:11 (Purple)
+    56: '#6b21a8'  // CS7  - Highest Control 1:11 (Deep Purple)
+};
+
 var getDscpColor = function(mark) {
     var dscp = (typeof mark === 'number' ? mark : parseInt(mark, 10)) & 0x3F;
-    if (dscp === 40 || dscp === 46 || dscp >= 48) return '#d9534f'; // Realtime: CS5/EF/CS6/CS7 (Red)
-    if (dscp >= 32 && dscp < 40) return '#f0ad4e';                  // Fast / Video: CS4/AF4x (Orange)
-    if (dscp >= 18 && dscp <= 30) return '#0275d8';  // Critical / Bulk (Blue)
-    if (dscp >= 8 && dscp <= 16) return '#5bc0de';   // Low / Background (Cyan)
-    return '#6c757d';                                 // Default CS0 (Gray)
+    if (dscpColorMap.hasOwnProperty(dscp)) return dscpColorMap[dscp];
+    return '#92400e'; // Non-standard / custom DSCP (e.g. DSCP-1) in Warm Brown
 };
 
 var formatSize = function(bytes) {
@@ -562,20 +583,31 @@ return view.extend({
                 outSpeed: outSpeed
             };
 
-            // DSCP Badges
+            // DSCP Badges (show up to 8 distinct tags instead of truncating at 3)
             var dscpBadges = [];
             if (host.dscp_counts) {
                 var dscpKeys = Object.keys(host.dscp_counts);
                 dscpKeys.sort(function(k1, k2) { return host.dscp_counts[k2] - host.dscp_counts[k1]; });
-                dscpKeys.slice(0, 3).forEach(function(dKey) {
+                var maxBadges = 8;
+                dscpKeys.slice(0, maxBadges).forEach(function(dKey) {
+                    var dVal = parseInt(dKey, 10);
                     var count = host.dscp_counts[dKey];
-                    var pct = host.connections > 0 ? Math.round((count / host.connections) * 100) : 0;
-                    var label = dscpToString(parseInt(dKey, 10)) + ' (' + pct + '%)';
+                    var rawPct = host.connections > 0 ? (count / host.connections) * 100 : 0;
+                    var pctText = (count > 0 && rawPct < 1) ? '<1%' : (Math.round(rawPct) + '%');
+                    var dName = dscpToString(dVal);
+                    var label = dName + ' (' + pctText + ')';
                     dscpBadges.push(E('span', {
                         'class': 'qm-badge',
-                        'style': 'background-color: ' + getDscpColor(parseInt(dKey, 10)) + ';'
+                        'style': 'background-color: ' + getDscpColor(dVal) + ';',
+                        'title': dName + ' (DSCP ' + dVal + '): ' + count + ' / ' + host.connections + ' (' + rawPct.toFixed(1) + '%)'
                     }, label));
                 });
+                if (dscpKeys.length > maxBadges) {
+                    dscpBadges.push(E('span', {
+                        'class': 'qm-badge',
+                        'style': 'background-color: #475569;'
+                    }, '+' + (dscpKeys.length - maxBadges)));
+                }
             }
 
             // Expand icon
