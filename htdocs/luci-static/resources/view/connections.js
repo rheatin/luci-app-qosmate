@@ -117,6 +117,7 @@ return view.extend({
     autoRefresh: true,
     refreshTimeout: null,
     hasPolledOnce: false,
+    dscpMetric: 'bytes', // 'bytes' or 'conns'
 
     // State for hosts and details
     expandedHosts: {},          // { '192.168.1.100': true }
@@ -283,7 +284,7 @@ return view.extend({
             view.renderHostTable();
         });
 
-        // Polling interval selector
+        // Polling interval selector (avoid LuCI E() boolean selected="false" quirk)
         var pollSelect = E('select', {
             'id': 'poll_interval_select',
             'style': 'margin-left: 6px; padding: 2px 6px; font-size: 0.85rem;',
@@ -304,13 +305,26 @@ return view.extend({
                 }
             }
         }, [
-            E('option', { 'value': '1', 'selected': view.pollInterval === 1 }, _('1s')),
-            E('option', { 'value': '2', 'selected': view.pollInterval === 2 }, _('2s (Default)')),
-            E('option', { 'value': '3', 'selected': view.pollInterval === 3 }, _('3s')),
-            E('option', { 'value': '5', 'selected': view.pollInterval === 5 }, _('5s')),
-            E('option', { 'value': '10', 'selected': view.pollInterval === 10 }, _('10s')),
-            E('option', { 'value': '0', 'selected': !view.autoRefresh }, _('Paused'))
+            E('option', { 'value': '1' }, _('1s')),
+            E('option', { 'value': '2' }, _('2s (Default)')),
+            E('option', { 'value': '3' }, _('3s')),
+            E('option', { 'value': '5' }, _('5s')),
+            E('option', { 'value': '10' }, _('10s')),
+            E('option', { 'value': '0' }, _('Paused'))
         ]);
+        pollSelect.value = view.autoRefresh ? String(view.pollInterval) : '0';
+
+        // DSCP badge metric toggle (traffic bytes vs connection count)
+        var dscpMetricBtn = E('button', {
+            'class': 'cbi-button cbi-button-neutral',
+            'style': 'margin-left: 6px; font-size: 0.8rem;',
+            'title': _('Toggle DSCP badge percentage between traffic bytes and connection count'),
+            'click': function() {
+                view.dscpMetric = (view.dscpMetric === 'bytes') ? 'conns' : 'bytes';
+                this.textContent = view.dscpMetric === 'bytes' ? _('DSCP: By Traffic') : _('DSCP: By Conns');
+                view.renderHostTable();
+            }
+        }, view.dscpMetric === 'bytes' ? _('DSCP: By Traffic') : _('DSCP: By Conns'));
 
         // Pause/Resume button
         var pauseBtn = E('button', {
@@ -360,7 +374,8 @@ return view.extend({
                     filterInput,
                     E('span', { 'style': 'font-size: 0.85rem; opacity: 0.8; margin-left: 8px;' }, _('Polling: ')),
                     pollSelect,
-                    pauseBtn
+                    pauseBtn,
+                    dscpMetricBtn
                 ]),
                 E('div', { 'style': 'font-size: 0.85rem; opacity: 0.75;' }, 
                     _('Click any host row to expand and inspect detailed top connections.'))
@@ -583,23 +598,59 @@ return view.extend({
                 outSpeed: outSpeed
             };
 
-            // DSCP Badges (show up to 8 distinct tags instead of truncating at 3)
+            // DSCP Badges: click any badge to filter that host's connections by exact DSCP
             var dscpBadges = [];
             if (host.dscp_counts) {
+                var useBytes = (view.dscpMetric === 'bytes' && host.dscp_bytes);
                 var dscpKeys = Object.keys(host.dscp_counts);
-                dscpKeys.sort(function(k1, k2) { return host.dscp_counts[k2] - host.dscp_counts[k1]; });
+                dscpKeys.sort(function(k1, k2) {
+                    if (useBytes) {
+                        var bDiff = (host.dscp_bytes[k2] || 0) - (host.dscp_bytes[k1] || 0);
+                        if (bDiff !== 0) return bDiff;
+                    }
+                    return host.dscp_counts[k2] - host.dscp_counts[k1];
+                });
+                var activeFilter = (view.hostDetailFilters[host.ip] || '').trim().toLowerCase();
                 var maxBadges = 8;
                 dscpKeys.slice(0, maxBadges).forEach(function(dKey) {
                     var dVal = parseInt(dKey, 10);
-                    var count = host.dscp_counts[dKey];
-                    var rawPct = host.connections > 0 ? (count / host.connections) * 100 : 0;
-                    var pctText = (count > 0 && rawPct < 1) ? '<1%' : (Math.round(rawPct) + '%');
+                    var count = host.dscp_counts[dKey] || 0;
+                    var bytes = (host.dscp_bytes && host.dscp_bytes[dKey]) || 0;
+                    var countPct = host.connections > 0 ? (count / host.connections) * 100 : 0;
+                    var bytePct = hostTotalBytes > 0 ? (bytes / hostTotalBytes) * 100 : 0;
+                    var primaryVal = useBytes ? bytes : count;
+                    var primaryPct = useBytes ? bytePct : countPct;
+                    var pctText = (primaryVal > 0 && primaryPct < 1) ? '<1%' : (Math.round(primaryPct) + '%');
                     var dName = dscpToString(dVal);
+                    var token = 'dscp:' + dVal;
+                    var isActive = isExpanded && activeFilter === token;
                     var label = dName + ' (' + pctText + ')';
                     dscpBadges.push(E('span', {
                         'class': 'qm-badge',
-                        'style': 'background-color: ' + getDscpColor(dVal) + ';',
-                        'title': dName + ' (DSCP ' + dVal + '): ' + count + ' / ' + host.connections + ' (' + rawPct.toFixed(1) + '%)'
+                        'style': 'background-color: ' + getDscpColor(dVal) + '; cursor: pointer;' +
+                                 (isActive ? ' outline: 2px solid #fff; outline-offset: 1px;' : ''),
+                        'title': dName + ' (DSCP ' + dVal + ') | ' +
+                                 _('Traffic') + ': ' + formatSize(bytes) + ' (' + bytePct.toFixed(1) + '%) | ' +
+                                 _('Conns') + ': ' + count + '/' + host.connections + ' (' + countPct.toFixed(1) + '%) — ' +
+                                 _('Click to filter'),
+                        'click': function(ev) {
+                            ev.stopPropagation();
+                            if (!view.hostDetailLimits[host.ip]) {
+                                view.hostDetailLimits[host.ip] = 100;
+                            }
+                            if (!view.hostDetailSortColumn[host.ip]) {
+                                view.hostDetailSortColumn[host.ip] = 'total_bytes';
+                                view.hostDetailSortDesc[host.ip] = true;
+                            }
+                            if (view.expandedHosts[host.ip] && (view.hostDetailFilters[host.ip] || '').trim().toLowerCase() === token) {
+                                view.hostDetailFilters[host.ip] = '';
+                            } else {
+                                view.expandedHosts[host.ip] = true;
+                                view.hostDetailFilters[host.ip] = token;
+                            }
+                            view.fetchHostDetails(host.ip);
+                            view.renderHostTable();
+                        }
                     }, label));
                 });
                 if (dscpKeys.length > maxBadges) {
@@ -689,10 +740,13 @@ return view.extend({
         var list = cached.list || (cached.connections ? Object.values(cached.connections) : []);
         var totalConns = cached.total_connections || list.length;
 
+        var safeId = ip.replace(/[^a-zA-Z0-9]/g, '_');
+
         // Sub-filter input
         var subFilterInput = E('input', {
             'type': 'text',
-            'placeholder': _('Filter Remote IP / Port / Protocol / DSCP...'),
+            'id': 'qm_subfilter_' + safeId,
+            'placeholder': _('Filter IP / Port / Proto / dscp:ef...'),
             'style': 'width: 250px; font-size: 0.82rem; padding: 2px 6px;',
             'value': currentFilter
         });
@@ -702,21 +756,23 @@ return view.extend({
             view.fetchHostDetails(ip);
         });
 
-        // Limit dropdown
+        // Limit dropdown (avoid LuCI E() boolean selected="false" quirk)
         var limitSelect = E('select', {
+            'id': 'qm_sublimit_' + safeId,
             'style': 'font-size: 0.82rem; padding: 2px 4px;',
             'change': function(ev) {
                 view.hostDetailLimits[ip] = parseInt(ev.target.value, 10);
                 view.fetchHostDetails(ip);
             }
         }, [
-            E('option', { 'value': '50', 'selected': currentLimit === 50 }, 'Top 50'),
-            E('option', { 'value': '100', 'selected': currentLimit === 100 }, 'Top 100'),
-            E('option', { 'value': '200', 'selected': currentLimit === 200 }, 'Top 200'),
-            E('option', { 'value': '500', 'selected': currentLimit === 500 }, 'Top 500')
+            E('option', { 'value': '50' }, 'Top 50'),
+            E('option', { 'value': '100' }, 'Top 100'),
+            E('option', { 'value': '200' }, 'Top 200'),
+            E('option', { 'value': '500' }, 'Top 500')
         ]);
+        limitSelect.value = String(currentLimit);
 
-        var subTable = E('table', { 'class': 'table cbi-section-table qm-sub-table', 'id': 'qm_subtable_' + ip.replace(/[^a-zA-Z0-9]/g, '_') }, [
+        var subTable = E('table', { 'class': 'table cbi-section-table qm-sub-table', 'id': 'qm_subtable_' + safeId }, [
             E('tr', { 'class': 'tr table-titles' }, [
                 E('th', { 'class': 'th qm-sort-header', 'click': function() { view.setDetailSort(ip, 'protocol'); } }, [ _('Protocol'), view.createDetailSortIndicator(ip, 'protocol') ]),
                 E('th', { 'class': 'th qm-sort-header', 'click': function() { view.setDetailSort(ip, 'sport'); } }, [ _('Local Endpoint'), view.createDetailSortIndicator(ip, 'sport') ]),
@@ -735,8 +791,8 @@ return view.extend({
             E('div', { 'class': 'qm-detail-header' }, [
                 E('div', { 'style': 'font-size: 0.85rem;' }, [
                     E('strong', {}, _('Connections for ') + ip + ': '),
-                    E('span', { 'class': 'qm-badge', 'style': 'background-color: #17a2b8;' }, totalConns.toLocaleString() + ' ' + _('total conns')),
-                    E('span', { 'style': 'opacity: 0.75; margin-left: 6px;' }, _('(Showing top %d by volume)').format(list.length))
+                    E('span', { 'class': 'qm-badge', 'id': 'qm_subtotal_' + safeId, 'style': 'background-color: #17a2b8;' }, totalConns.toLocaleString() + ' ' + _('total conns')),
+                    E('span', { 'id': 'qm_subshowing_' + safeId, 'style': 'opacity: 0.75; margin-left: 6px;' }, _('(Showing top %d by volume)').format(list.length))
                 ]),
                 E('div', { 'style': 'display: flex; align-items: center; gap: 8px;' }, [
                     subFilterInput,
@@ -879,11 +935,22 @@ return view.extend({
     },
 
     updateHostDetailSubTable: function(ip) {
-        var tableId = 'qm_subtable_' + ip.replace(/[^a-zA-Z0-9]/g, '_');
-        var subTable = document.getElementById(tableId);
+        var safeId = ip.replace(/[^a-zA-Z0-9]/g, '_');
+        var subTable = document.getElementById('qm_subtable_' + safeId);
         if (subTable) {
-            var cached = this.cachedHostDetails[ip] || { list: [] };
+            var cached = this.cachedHostDetails[ip] || { list: [], total_connections: 0 };
             var list = cached.list || (cached.connections ? Object.values(cached.connections) : []);
+            var totalConns = cached.total_connections || list.length;
+            var totalEl = document.getElementById('qm_subtotal_' + safeId);
+            if (totalEl) totalEl.textContent = totalConns.toLocaleString() + ' ' + _('total conns');
+            var showingEl = document.getElementById('qm_subshowing_' + safeId);
+            if (showingEl) showingEl.textContent = _('(Showing top %d by volume)').format(list.length);
+            var limitEl = document.getElementById('qm_sublimit_' + safeId);
+            if (limitEl) limitEl.value = String(this.hostDetailLimits[ip] || 100);
+            var filterEl = document.getElementById('qm_subfilter_' + safeId);
+            if (filterEl && document.activeElement !== filterEl) {
+                filterEl.value = this.hostDetailFilters[ip] || '';
+            }
             this.populateSubTableRows(subTable, ip, list);
         }
     },

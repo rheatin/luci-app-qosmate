@@ -194,7 +194,8 @@ local function get_host_summaries()
                     tcp_conns = 0,
                     udp_conns = 0,
                     other_conns = 0,
-                    dscp_counts = {}
+                    dscp_counts = {},
+                    dscp_bytes = {}
                 }
                 hosts_map[host_ip] = h
             end
@@ -215,6 +216,7 @@ local function get_host_summaries()
 
             local d_key = tostring(raw.dscp)
             h.dscp_counts[d_key] = (h.dscp_counts[d_key] or 0) + 1
+            h.dscp_bytes[d_key] = (h.dscp_bytes[d_key] or 0) + in_bytes + out_bytes
         end
     end
     f:close()
@@ -242,11 +244,45 @@ local function get_host_summaries()
     }
 end
 
+-- DSCP name lookup for filter expressions like "dscp:ef" or "dscp:cs1"
+local DSCP_NAME_MAP = {
+    cs0 = 0, be = 0, default = 0,
+    cs1 = 8, af11 = 10, af12 = 12, af13 = 14,
+    cs2 = 16, af21 = 18, af22 = 20, af23 = 22,
+    cs3 = 24, af31 = 26, af32 = 28, af33 = 30,
+    cs4 = 32, af41 = 34, af42 = 36, af43 = 38,
+    cs5 = 40, ef = 46, cs6 = 48, cs7 = 56
+}
+
+local function parse_dscp_filter(raw_filter)
+    if not raw_filter or raw_filter == "" then
+        return nil, nil
+    end
+    local lower = string.lower(raw_filter)
+    local dscp_val = nil
+    -- Extract optional "dscp:<name|num>" token from filter string
+    local rest = lower:gsub("dscp:(%S+)", function(tok)
+        local n = tonumber(tok)
+        if n then
+            dscp_val = n
+        elseif DSCP_NAME_MAP[tok] ~= nil then
+            dscp_val = DSCP_NAME_MAP[tok]
+        else
+            local custom = tok:match("^dscp%-(%d+)$")
+            if custom then dscp_val = tonumber(custom) end
+        end
+        return ""
+    end)
+    rest = rest:gsub("^%s+", ""):gsub("%s+$", "")
+    if rest == "" then rest = nil end
+    return dscp_val, rest
+end
+
 -- Retrieve detailed connections with on-the-fly streaming filter and bounded memory
 local function get_detailed_connections(args)
     args = args or {}
     local target_ip = args.ip
-    local query_filter = args.filter and string.lower(args.filter) or nil
+    local dscp_filter, query_filter = parse_dscp_filter(args.filter)
     local limit = tonumber(args.limit) or 100
     if limit <= 0 then limit = 100 end
     if limit > 500 then limit = 500 end  -- Hard safety cap to prevent ubus overload
@@ -284,7 +320,7 @@ local function get_detailed_connections(args)
                     is_ip_match = (src == target_ip)
                 end
 
-                if is_ip_match then
+                if is_ip_match and (dscp_filter == nil or raw.dscp == dscp_filter) then
                     matching_total = matching_total + 1
 
                     local total_bytes = in_bytes + out_bytes
